@@ -2960,6 +2960,17 @@ unsafe fn is_ime_input_source_active() -> bool {
     }
 }
 
+thread_local! {
+    static KEY_TO_INPUT_METHOD: Cell<bool> = const { Cell::new(false) };
+    static GIVING_KEY_TO_INPUT_METHOD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// HERDR: called while a key is dispatched: the app doesn't act on it, and AppKit's
+/// input method gets it instead (an SKK input method's Ctrl+J, for example).
+pub fn give_key_to_input_method() {
+    KEY_TO_INPUT_METHOD.set(true);
+}
+
 extern "C" fn handle_key_event(
     this: &AnyObject,
     native_event: *mut AnyObject,
@@ -2999,6 +3010,7 @@ extern "C" fn handle_key_event(
             }
 
             drop(lock);
+            KEY_TO_INPUT_METHOD.set(false);
 
             // HERDR: Alt shortcuts must never enter AppKit's Option/dead-key composition.
             if key_down_event.keystroke.modifiers.alt
@@ -3077,6 +3089,19 @@ extern "C" fn handle_key_event(
             }
 
             let handled = run_callback(PlatformInput::KeyDown(key_down_event.clone()));
+            // HERDR: not on the paths above: the composing and IME-first ones showed the
+            // input method the key already, and Option as Alt keeps it from AppKit.
+            if KEY_TO_INPUT_METHOD.take() {
+                GIVING_KEY_TO_INPUT_METHOD.set(true);
+                unsafe {
+                    let input_context: *mut AnyObject = msg_send![this, inputContext];
+                    if !input_context.is_null() {
+                        let _: Bool = msg_send![input_context, handleEvent: native_event];
+                    }
+                }
+                GIVING_KEY_TO_INPUT_METHOD.set(false);
+                return Bool::YES;
+            }
             if handled == Bool::YES {
                 return Bool::YES;
             }
@@ -3866,6 +3891,11 @@ extern "C" fn insert_text(
         };
 
         let text = text.to_str();
+        // HERDR: text the ignored key types without an input method taking it (a bound
+        // `j` on ABC) must not reach the app, as with Ghostty's `ignore`.
+        if GIVING_KEY_TO_INPUT_METHOD.get() {
+            return;
+        }
         let replacement_range = replacement_range.to_range();
         with_input_handler(this, |input_handler| {
             input_handler.replace_text_in_range(replacement_range, text)
